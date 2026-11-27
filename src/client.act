@@ -17,14 +17,20 @@ class Frame:
     def __init__(self):
         self.stream_id = 0
 
-    def __str__(self):
-        return 'Frame()'
-
     def __len__(self):
         return 0
 
     def serialize(self):
         return b''
+
+
+extension Frame(Show):
+    def __str__(self):
+        return 'Frame()'
+
+    def __repr__(self) -> str:
+        base: value = self
+        return repr(base)
 
 PADDED: u32 = 0x8
 END_STREAM: u32 = 0x1
@@ -36,10 +42,6 @@ class DataFrame(Frame):
         self.pad_len = pad_len
         self.stream_id = stream_id
         self.end_stream = end_stream
-
-    def __str__(self):
-        data_excerpt = self.data if len(self.data) < 20 else self.data[:20]
-        return 'DataFrame(data=' + str(data_excerpt) + ', pad_len=' + str(self.pad_len) + ', stream_id=' + str(self.stream_id) + ', end_stream=' + str(self.end_stream) + ')'
 
     def serialize(self):
         serialized = b''
@@ -65,6 +67,16 @@ class DataFrame(Frame):
 
         return serialized
 
+
+extension DataFrame(Show):
+    def __str__(self):
+        data_excerpt = self.data if len(self.data) < 20 else self.data[:20]
+        return 'DataFrame(data=' + str(data_excerpt) + ', pad_len=' + str(self.pad_len) + ', stream_id=' + str(self.stream_id) + ', end_stream=' + str(self.end_stream) + ')'
+
+    def __repr__(self) -> str:
+        base: value = self
+        return repr(base)
+
 PRIORITY: u32 = 0x20
 END_HEADERS: u32 = 0x04
 
@@ -76,10 +88,6 @@ class HeadersFrame(Frame):
         self.priority = priority
         self.end_headers = end_headers
         self.end_stream = end_stream
-
-    def __str__(self):
-        data_excerpt = self.field_data if len(self.field_data) < 20 else self.field_data[:20]
-        return 'HeadersFrame(field_data=' + str(data_excerpt) + ', pad_len=' + str(self.pad_len) + ', stream_id=' + str(self.stream_id) + ', priority=' + str(self.priority) +', end_headers=' + str(self.end_headers) +', end_stream=' + str(self.end_stream) + ')'
 
     def serialize(self) -> bytes:
         serialized = b''
@@ -116,6 +124,16 @@ class HeadersFrame(Frame):
 
         return serialized
 
+
+extension HeadersFrame(Show):
+    def __str__(self):
+        data_excerpt = self.field_data if len(self.field_data) < 20 else self.field_data[:20]
+        return 'HeadersFrame(field_data=' + str(data_excerpt) + ', pad_len=' + str(self.pad_len) + ', stream_id=' + str(self.stream_id) + ', priority=' + str(self.priority) +', end_headers=' + str(self.end_headers) +', end_stream=' + str(self.end_stream) + ')'
+
+    def __repr__(self) -> str:
+        base: value = self
+        return repr(base)
+
 class PriorityFrame(Frame):
     pass
 
@@ -123,9 +141,6 @@ class RstStreamFrame(Frame):
     def __init__(self, error_code: int, stream_id: u32):
         self.error_code = error_code
         self.stream_id = stream_id
-
-    def __str__(self) -> str:
-        return 'RstStreamFrame(error_code=' + str(self.error_code) + ', stream_id=' + str(self.stream_id) + ')'
 
     def serialize(self) -> bytes:
         serialized = b''
@@ -138,7 +153,15 @@ class RstStreamFrame(Frame):
         serialized += bytes([int((error_code32 & 0xFF000000) >> 24), int((error_code32 & 0xFF0000) >> 16), int((error_code32 & 0xFF00) >> 8), int(error_code32 & 0xFF)])
 
         return serialized
-        
+
+
+extension RstStreamFrame(Show):
+    def __str__(self) -> str:
+        return 'RstStreamFrame(error_code=' + str(self.error_code) + ', stream_id=' + str(self.stream_id) + ')'
+
+    def __repr__(self) -> str:
+        base: value = self
+        return repr(base)
 
 class SettingsFrame(Frame):
     def __init__(self, settings: dict[u16, u32], ack: bool = False):
@@ -149,9 +172,6 @@ class SettingsFrame(Frame):
         #    raise ValueError("ACK flag cannot coincide with payload in SETTINGS frame")
 
         self.ack = ack
-
-    def __str__(self) -> str:
-        return 'SettingsFrame(settings=' + str(self.settings) + ', ack=' + str(self.ack) + ')'
 
     def serialize(self) -> bytes:
         serialized = b''
@@ -178,6 +198,15 @@ class SettingsFrame(Frame):
 
         return serialized
 
+
+extension SettingsFrame(Show):
+    def __str__(self) -> str:
+        return 'SettingsFrame(settings=' + str(self.settings) + ', ack=' + str(self.ack) + ')'
+
+    def __repr__(self) -> str:
+        base: value = self
+        return repr(base)
+
 class PushPromiseFrame(Frame):
     def __init__(self, promised_stream_id: u32, field_data: bytes, pad_len: int, stream_id: u32, end_headers: bool):
         self.field_data = field_data
@@ -185,10 +214,6 @@ class PushPromiseFrame(Frame):
         self.promised_stream_id = promised_stream_id
         self.stream_id = stream_id
         self.end_headers = end_headers
-
-    def __str__(self):
-        data_excerpt = self.field_data if len(self.field_data) < 20 else self.field_data[:20]
-        return 'PushPromiseFrame(field_data=' + str(data_excerpt) + ', pad_len=' + str(self.pad_len) + ', promised_stream_id=' + str(self.promised_stream_id) + ', stream_id=' + str(self.stream_id) + ', end_headers=' + str(self.end_headers) + ')'
 
     def serialize(self) -> bytes:
         serialized = b''
@@ -218,15 +243,22 @@ class PushPromiseFrame(Frame):
 
         return serialized
 
+
+extension PushPromiseFrame(Show):
+    def __str__(self):
+        data_excerpt = self.field_data if len(self.field_data) < 20 else self.field_data[:20]
+        return 'PushPromiseFrame(field_data=' + str(data_excerpt) + ', pad_len=' + str(self.pad_len) + ', promised_stream_id=' + str(self.promised_stream_id) + ', stream_id=' + str(self.stream_id) + ', end_headers=' + str(self.end_headers) + ')'
+
+    def __repr__(self) -> str:
+        base: value = self
+        return repr(base)
+
 ACK: u32 = 0x01
 class PingFrame(Frame):
     def __init__(self, ack: bool, data: bytes):
         Frame.__init__(self)  # Initialize parent attributes
         self.ack = ack
         self.data = data
-
-    def __str__(self) -> str:
-        return 'PingFrame(ack=' + str(self.ack) + ', data=' + str(self.data) + ')'
 
     def serialize(self) -> bytes:
         serialized = b''
@@ -246,6 +278,15 @@ class PingFrame(Frame):
 
         return serialized
 
+
+extension PingFrame(Show):
+    def __str__(self) -> str:
+        return 'PingFrame(ack=' + str(self.ack) + ', data=' + str(self.data) + ')'
+
+    def __repr__(self) -> str:
+        base: value = self
+        return repr(base)
+
 class GoAwayFrame(Frame):
     def __init__(self, last_stream_id: u32, error_code: int, debug_data: bytes):
         Frame.__init__(self)  # Initialize parent attributes
@@ -253,8 +294,14 @@ class GoAwayFrame(Frame):
         self.error_code = error_code
         self.debug_data = debug_data
 
+
+extension GoAwayFrame(Show):
     def __str__(self) -> str:
         return 'GoAwayFrame(last_stream_id=' + str(self.last_stream_id) + ', error_code=' + str(self.error_code) + ', debug_data=' + str(self.debug_data) + ')'
+
+    def __repr__(self) -> str:
+        base: value = self
+        return repr(base)
 
 class WindowUpdateFrame(Frame):
     def __init__(self, increment_size: u32, stream_id: u32):
@@ -278,19 +325,20 @@ class WindowUpdateFrame(Frame):
 
         return serialized
 
+
+extension WindowUpdateFrame(Show):
     def __str__(self) -> str:
         return 'WindowUpdateFrame(increment_size=' + str(self.increment_size) + ', stream_id=' + str(self.stream_id) + ')'
-        
+
+    def __repr__(self) -> str:
+        base: value = self
+        return repr(base)
 
 class ContinuationFrame(Frame):
     def __init__(self, field_data: bytes, stream_id: u32, end_headers: bool):
         self.field_data = field_data
         self.stream_id = stream_id
         self.end_headers = end_headers
-
-    def __str__(self):
-        data_excerpt = self.field_data if len(self.field_data) < 20 else self.field_data[:20]
-        return 'ContinuationFrame(field_data=' + str(data_excerpt) + ', stream_id=' + str(self.stream_id) + ', end_headers=' + str(self.end_headers) + ')'
 
     def serialize(self) -> bytes:
         serialized = b''
@@ -314,6 +362,17 @@ class ContinuationFrame(Frame):
         return serialized
 
 # stream states
+
+
+extension ContinuationFrame(Show):
+    def __str__(self):
+        data_excerpt = self.field_data if len(self.field_data) < 20 else self.field_data[:20]
+        return 'ContinuationFrame(field_data=' + str(data_excerpt) + ', stream_id=' + str(self.stream_id) + ', end_headers=' + str(self.end_headers) + ')'
+
+    def __repr__(self) -> str:
+        base: value = self
+        return repr(base)
+
 IDLE: int = 0
 OPEN: int = 1
 RESERVED_LOCAL: int = 2
