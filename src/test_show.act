@@ -1,0 +1,21 @@
+import testing
+import client
+
+
+def check_rendering[A(Show)](frame: A, expected: str):
+    testing.assertEqual(str(frame), expected)
+    testing.assertTrue(repr(frame).startswith("<"), "Frame repr should retain value's default")
+
+
+def _test_frame_renderers():
+    check_rendering(client.Frame(), "Frame()")
+    check_rendering(client.DataFrame(b"abc", 0, 1), "DataFrame(data=b'abc', pad_len=0, stream_id=1, end_stream=False)")
+    check_rendering(client.HeadersFrame(b"abc", 0, 1, False, True, False), "HeadersFrame(field_data=b'abc', pad_len=0, stream_id=1, priority=False, end_headers=True, end_stream=False)")
+    check_rendering(client.PriorityFrame(), "Frame()")
+    check_rendering(client.RstStreamFrame(2, 1), "RstStreamFrame(error_code=2, stream_id=1)")
+    check_rendering(client.SettingsFrame({}, True), "SettingsFrame(settings={{}}, ack=True)")
+    check_rendering(client.PushPromiseFrame(3, b"abc", 0, 1, True), "PushPromiseFrame(field_data=b'abc', pad_len=0, promised_stream_id=3, stream_id=1, end_headers=True)")
+    check_rendering(client.PingFrame(False, b"12345678"), "PingFrame(ack=False, data=b'12345678')")
+    check_rendering(client.GoAwayFrame(1, 2, b"abc"), "GoAwayFrame(last_stream_id=1, error_code=2, debug_data=b'abc')")
+    check_rendering(client.WindowUpdateFrame(1024, 1), "WindowUpdateFrame(increment_size=1024, stream_id=1)")
+    check_rendering(client.ContinuationFrame(b"abc", 1, True), "ContinuationFrame(field_data=b'abc', stream_id=1, end_headers=True)")
