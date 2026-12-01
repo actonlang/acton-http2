@@ -40,6 +40,32 @@ def _test_many_inflaters():
         inflater = hpack.Inflater()
         testing.assertEqual(inflater.inflate(block), _headers(0))
 
+def _test_restored_tables():
+    """A restored Deflater and Inflater start new dynamic tables, as on a new
+    connection, and the originals keep theirs"""
+    deflater = hpack.Deflater()
+    inflater = hpack.Inflater()
+    for k in range(3):
+        testing.assertEqual(inflater.inflate(deflater.deflate(_headers(k))), _headers(k))
+    restored_deflater = deserialize(serialize(deflater))
+    restored_inflater = deserialize(serialize(inflater))
+    if isinstance(restored_deflater, hpack.Deflater):
+        if isinstance(restored_inflater, hpack.Inflater):
+            # A restore leaves the state of nghttp2 None
+            testing.assertNone(restored_deflater._deflater)
+            testing.assertNone(restored_inflater._inflater)
+            # A new table gives the block that a new Deflater gives
+            block = restored_deflater.deflate(_headers(3))
+            testing.assertEqual(block, hpack.Deflater().deflate(_headers(3)))
+            testing.assertEqual(restored_inflater.inflate(block), _headers(3))
+            testing.assertNotNone(restored_deflater._deflater)
+            testing.assertNotNone(restored_inflater._inflater)
+            for k in range(4, 8):
+                testing.assertEqual(restored_inflater.inflate(restored_deflater.deflate(_headers(k))), _headers(k))
+                testing.assertEqual(inflater.inflate(deflater.deflate(_headers(k))), _headers(k))
+            return
+    testing.error("deserialize did not give a Deflater and an Inflater")
+
 actor _test_inflater_keeps_state_across_gc(t: testing.EnvT):
     """An Inflater keeps its dynamic table across collections"""
     deflater = hpack.Deflater()
