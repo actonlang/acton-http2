@@ -1,0 +1,242 @@
+import net
+import testing
+
+import client
+import hpack
+
+_DATA = 0
+_HEADERS = 1
+_PUSH_PROMISE = 5
+_CONTINUATION = 9
+
+_END_STREAM = 0x1
+_END_HEADERS = 0x4
+
+def _response_headers(k: int) -> dict[str, str]:
+    return {
+        ":status": "200",
+        "content-type": "text/plain",
+        "server": "acton-test",
+        "x-response": str(k),
+    }
+
+def _trailers(k: int) -> dict[str, str]:
+    return {"x-trailer": str(k)}
+
+def _frame(frame_type: int, flags: int, stream_id: int, payload: bytes) -> bytes:
+    n = len(payload)
+    return bytes([(n >> 16) & 0xff, (n >> 8) & 0xff, n & 0xff, frame_type, flags,
+                  (stream_id >> 24) & 0x7f, (stream_id >> 16) & 0xff,
+                  (stream_id >> 8) & 0xff, stream_id & 0xff]) + payload
+
+def _block_frames(frame_type: int, flags: int, stream_id: int, prefix: bytes, block: bytes, split: bool) -> bytes:
+    """A header block in one HEADERS or PUSH_PROMISE frame, or with its
+    second half in a CONTINUATION frame"""
+    if not split:
+        return _frame(frame_type, flags | _END_HEADERS, stream_id, prefix + block)
+    half = len(block) // 2
+    return (_frame(frame_type, flags, stream_id, prefix + block[:half])
+            + _frame(_CONTINUATION, _END_HEADERS, stream_id, block[half:]))
+
+actor _Server(cap: net.TCPListenCap, on_listen: action(int) -> None, on_error: action(str) -> None):
+    """An HTTP/2 server on 127.0.0.1 that answers each request with the
+    frames that _response gives for its path. One Deflater encodes all its
+    header blocks, so it sends the fields that earlier blocks added to the
+    dynamic table as indexes into that table."""
+    deflater = hpack.Deflater()
+    inflater = hpack.Inflater()
+    var buf = b""
+    var preface = True
+    var held = b""
+    var connections: list[net.TCPListenConnection] = []
+    var listener: ?net.TCPListener = None
+
+    def _response(stream_id: int, path: str) -> bytes:
+        """The frames for a request of /<kind>/<k>: the header block of
+        _response_headers(k) and the path as the body. Kind push sends a
+        push promise first. Kind split sends a push promise too, and both
+        header blocks in two frames each. Kind trailers ends with the
+        header block of _trailers(k). Kind late sends its body after the
+        next response."""
+        kind = path.split("/")[1]
+        k = int(path.split("/")[2])
+        split = (kind == "split")
+        frames = b""
+        if kind == "push" or split:
+            promise = deflater.deflate({":method": "GET", ":scheme": "http", ":authority": "127.0.0.1",
+                                        ":path": "/pushed/" + str(k), "x-promise": str(k)})
+            frames += _block_frames(_PUSH_PROMISE, 0, stream_id, bytes([0, 0, 0, 2 * k]), promise, split)
+        frames += _block_frames(_HEADERS, 0, stream_id, b"", deflater.deflate(_response_headers(k)), split)
+        if kind == "trailers":
+            frames += _frame(_DATA, 0, stream_id, path.encode())
+            frames += _block_frames(_HEADERS, _END_STREAM, stream_id, b"", deflater.deflate(_trailers(k)), False)
+        else:
+            body = _frame(_DATA, _END_STREAM, stream_id, path.encode())
+            if kind == "late":
+                held = body
+                return frames
+            frames += body
+        frames += held
+        held = b""
+        return frames
+
+    def _on_listen(l: net.TCPListener, error: ?str):
+        if error is not None:
+            on_error("listen error: " + error)
+        else:
+            on_listen(l.endpoint().port)
+
+    def _on_accept(c: net.TCPListenConnection):
+        connections.append(c)
+        c.cb_install(_on_receive, _on_connection_error)
+
+    def _on_connection_error(c: net.TCPListenConnection, error: str):
+        pass
+
+    def _on_receive(c: net.TCPListenConnection, data: bytes):
+        buf += data
+        if preface:
+            # The connection starts with the 24 bytes of the client preface
+            if len(buf) < len(client.CLIENT_PREFACE):
+                return
+            buf = buf[len(client.CLIENT_PREFACE):]
+            preface = False
+        while len(buf) >= 9:
+            length = (buf[0] << 16) + (buf[1] << 8) + buf[2]
+            if len(buf) < 9 + length:
+                break
+            if buf[3] == _HEADERS:
+                # A request: a HEADERS frame with its whole header block
+                stream_id = ((buf[5] & 0x7f) << 24) + (buf[6] << 16) + (buf[7] << 8) + buf[8]
+                request = inflater.inflate(buf[9:9 + length])
+                c.write(_response(stream_id, request[":path"]))
+            buf = buf[9 + length:]
+
+    def close():
+        l = listener
+        if l is not None:
+            l.close()
+        for c in connections:
+            c.close()
+
+    def __startup__():
+        listener = net.TCPListener(cap, "127.0.0.1", 0, _on_listen, _on_accept)
+
+def _expected_headers(path: str) -> dict[str, str]:
+    """The header fields of the response to path, trailers included"""
+    k = int(path.split("/")[2])
+    headers = _response_headers(k)
+    if path.startswith("/trailers/"):
+        headers.update(_trailers(k).items())
+    return headers
+
+actor _test_responses_on_one_connection(t: testing.EnvT):
+    """Each response on a connection gets the header fields that the server
+    sent, also when its header block refers to entries that earlier blocks
+    added to the dynamic table"""
+    paths = ["/plain/1", "/push/2", "/late/3", "/split/4", "/trailers/5", "/plain/6"]
+    var responses: dict[str, dict[str, str]] = {}
+    var done = False
+    var server: ?_Server = None
+
+    def _finish(error: ?Exception):
+        if not done:
+            done = True
+            s = server
+            if s is not None:
+                s.close()
+            if error is not None:
+                t.failure(error)
+            else:
+                t.success()
+
+    def _on_response(c: client.Http2Client, headers: dict[str, str], body: bytes):
+        responses[body.decode()] = headers
+        if len(responses) == len(paths):
+            try:
+                for path in paths:
+                    testing.assertEqual(responses[path], _expected_headers(path), "headers of the response to " + path)
+                _finish(None)
+            except Exception as e:
+                _finish(e)
+
+    def _on_connect(c: client.Http2Client):
+        pass
+
+    def _on_error(c: client.Http2Client, error: str):
+        _finish(Exception("Http2Client error: " + error))
+
+    def _on_server_error(error: str):
+        _finish(Exception("Server error: " + error))
+
+    def _on_listen(port: int):
+        tcp_cap = net.TCPCap(net.NetCap(t.env.cap))
+        c = client.Http2Client(net.TCPConnectCap(tcp_cap), "127.0.0.1", port, _on_connect, _on_error, tls=False)
+        for path in paths:
+            c.get(path, _on_response)
+
+    def __startup__():
+        server = _Server(net.TCPListenCap(net.TCPCap(net.NetCap(t.env.cap))), _on_listen, _on_server_error)
+
+actor _test_raw_streams_on_one_connection(t: testing.EnvT):
+    """The header callback of a raw stream gets the header fields of each
+    header block, the trailers on their own, also when a block refers to
+    entries that earlier blocks added to the dynamic table"""
+    paths = ["/plain/1", "/trailers/2", "/plain/3"]
+    var expected: list[(u32, dict[str, str], bool)] = []
+    var got: list[(u32, dict[str, str], bool)] = []
+    var done = False
+    var server: ?_Server = None
+
+    def _finish(error: ?Exception):
+        if not done:
+            done = True
+            s = server
+            if s is not None:
+                s.close()
+            if error is not None:
+                t.failure(error)
+            else:
+                t.success()
+
+    def _on_headers(c: client.Http2Client, stream_id: u32, headers: dict[str, str], end_stream: bool):
+        got.append((stream_id, headers, end_stream))
+        # A header block for each response and one for the trailers
+        if len(got) == len(paths) + 1:
+            try:
+                for i in range(len(got)):
+                    got_stream_id, got_headers, got_end_stream = got[i]
+                    want_stream_id, want_headers, want_end_stream = expected[i]
+                    testing.assertEqual(got_stream_id, want_stream_id, "stream of header block " + str(i))
+                    testing.assertEqual(got_headers, want_headers, "header block " + str(i))
+                    testing.assertEqual(got_end_stream, want_end_stream, "end of stream with header block " + str(i))
+                _finish(None)
+            except Exception as e:
+                _finish(e)
+
+    def _on_data(c: client.Http2Client, stream_id: u32, data: bytes, end_stream: bool):
+        pass
+
+    def _on_connect(c: client.Http2Client):
+        pass
+
+    def _on_error(c: client.Http2Client, error: str):
+        _finish(Exception("Http2Client error: " + error))
+
+    def _on_server_error(error: str):
+        _finish(Exception("Server error: " + error))
+
+    def _on_listen(port: int):
+        tcp_cap = net.TCPCap(net.NetCap(t.env.cap))
+        c = client.Http2Client(net.TCPConnectCap(tcp_cap), "127.0.0.1", port, _on_connect, _on_error, tls=False)
+        for path in paths:
+            stream_id = c.start_raw_stream(_on_headers, _on_data)
+            k = int(path.split("/")[2])
+            expected.append((stream_id, _response_headers(k), False))
+            if path.startswith("/trailers/"):
+                expected.append((stream_id, _trailers(k), True))
+            request = {":method": "GET", ":scheme": "http", ":authority": "127.0.0.1", ":path": path}
+            c.raw_send_headers(stream_id, request, True)
+
+    def __startup__():
+        server = _Server(net.TCPListenCap(net.TCPCap(net.NetCap(t.env.cap))), _on_listen, _on_server_error)
