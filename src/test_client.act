@@ -6,11 +6,18 @@ import hpack
 
 _DATA = 0
 _HEADERS = 1
+_PRIORITY = 2
 _PUSH_PROMISE = 5
+_WINDOW_UPDATE = 8
 _CONTINUATION = 9
 
 _END_STREAM = 0x1
 _END_HEADERS = 0x4
+_PADDED = 0x8
+
+# The defaults of SETTINGS_MAX_FRAME_SIZE and SETTINGS_INITIAL_WINDOW_SIZE
+_MAX_FRAME_SIZE = 16384
+_INITIAL_WINDOW = 65535
 
 def _response_headers(k: int) -> dict[str, str]:
     return {
@@ -38,44 +45,114 @@ def _block_frames(frame_type: int, flags: int, stream_id: int, prefix: bytes, bl
     return (_frame(frame_type, flags, stream_id, prefix + block[:half])
             + _frame(_CONTINUATION, _END_HEADERS, stream_id, block[half:]))
 
+def _data_frames(stream_id: int, data: bytes, flags: int) -> bytes:
+    """data in DATA frames of at most _MAX_FRAME_SIZE bytes, with flags on
+    the last one"""
+    frames = b""
+    rest = data
+    while len(rest) > _MAX_FRAME_SIZE:
+        frames += _frame(_DATA, 0, stream_id, rest[:_MAX_FRAME_SIZE])
+        rest = rest[_MAX_FRAME_SIZE:]
+    return frames + _frame(_DATA, flags, stream_id, rest)
+
+def _window_update(stream_id: int, increment: int) -> bytes:
+    return _frame(_WINDOW_UPDATE, 0, stream_id,
+                  bytes([(increment >> 24) & 0x7f, (increment >> 16) & 0xff,
+                         (increment >> 8) & 0xff, increment & 0xff]))
+
+def _data_payloads(frames: bytes) -> list[(int, int)]:
+    """The stream id and payload length of each DATA frame in frames"""
+    payloads = []
+    rest = frames
+    while len(rest) >= 9:
+        length = (rest[0] << 16) + (rest[1] << 8) + rest[2]
+        if rest[3] == _DATA:
+            stream_id = ((rest[5] & 0x7f) << 24) + (rest[6] << 16) + (rest[7] << 8) + rest[8]
+            payloads.append((stream_id, length))
+        rest = rest[9 + length:]
+    return payloads
+
+def _body(n: int) -> bytes:
+    """A request body of n bytes that repeat with a period of 251, so a
+    piece in the wrong place changes it"""
+    return bytes([i % 251 for i in range(n)])
+
 actor _Server(cap: net.TCPListenCap, on_listen: action(int) -> None, on_error: action(str) -> None):
-    """An HTTP/2 server on 127.0.0.1 that answers each request with the
-    frames that _response gives for its path. One Deflater encodes all its
-    header blocks, so it sends the fields that earlier blocks added to the
-    dynamic table as indexes into that table."""
+    """An HTTP/2 server on 127.0.0.1 that answers each request, when the
+    request has ended, with the frames that _response gives for its path
+    and body. One Deflater encodes all its header blocks, so it sends the
+    fields that earlier blocks added to the dynamic table as indexes into
+    that table. A WINDOW_UPDATE frame with increment 0 is a protocol error
+    (RFC 9113, section 6.9), which the server reports with on_error. The
+    server keeps the flow-control windows that the client gives it, for the
+    connection (stream 0) and for each stream, but sends whatever it has."""
     deflater = hpack.Deflater()
     inflater = hpack.Inflater()
     var buf = b""
     var preface = True
     var held = b""
+    var paths: dict[int, str] = {}
+    var bodies: dict[int, bytes] = {}
+    var windows: dict[int, int] = {0: _INITIAL_WINDOW}
     var connections: list[net.TCPListenConnection] = []
     var listener: ?net.TCPListener = None
 
-    def _response(stream_id: int, path: str) -> bytes:
+    def _response(stream_id: int, path: str, request_body: bytes) -> bytes:
         """The frames for a request of /<kind>/<k>: the header block of
         _response_headers(k) and the path as the body. Kind push sends a
         push promise first. Kind split sends a push promise too, and both
         header blocks in two frames each. Kind trailers ends with the
-        header block of _trailers(k). Kind late sends its body after the
-        next response."""
+        header block of _trailers(k), and kind split-trailers ends with it
+        in two frames. Kind late sends its body after the next response.
+        Kind empty-first sends an empty DATA frame before the body, and
+        kind empty-end ends with an empty DATA frame. Kind ignored sends a
+        PRIORITY frame and a frame of an unknown type first. Kind padded
+        sends its body in two padded DATA frames, the second with a Pad
+        Length of 0. Kind echo sends the request body as its body, and kind
+        large sends ok when the request body is _body() of its length.
+        Kind windows sends the connection window and the largest stream
+        window as its body."""
         kind = path.split("/")[1]
         k = int(path.split("/")[2])
         split = (kind == "split")
         frames = b""
+        if kind == "ignored":
+            frames += _frame(_PRIORITY, 0, stream_id, bytes([0, 0, 0, 0, 15]))
+            frames += _frame(0xbb, 0, 0, b"unknown")
         if kind == "push" or split:
             promise = deflater.deflate({":method": "GET", ":scheme": "http", ":authority": "127.0.0.1",
                                         ":path": "/pushed/" + str(k), "x-promise": str(k)})
             frames += _block_frames(_PUSH_PROMISE, 0, stream_id, bytes([0, 0, 0, 2 * k]), promise, split)
         frames += _block_frames(_HEADERS, 0, stream_id, b"", deflater.deflate(_response_headers(k)), split)
-        if kind == "trailers":
-            frames += _frame(_DATA, 0, stream_id, path.encode())
-            frames += _block_frames(_HEADERS, _END_STREAM, stream_id, b"", deflater.deflate(_trailers(k)), False)
+        body = path.encode()
+        if kind == "echo":
+            body = request_body
+        elif kind == "large":
+            body = b"ok" if request_body == _body(len(request_body)) else b"another body"
+        elif kind == "windows":
+            largest = 0
+            for window_stream_id, window in windows.items():
+                if window_stream_id != 0 and window > largest:
+                    largest = window
+            body = (str(windows[0]) + " " + str(largest)).encode()
+        if kind == "trailers" or kind == "split-trailers":
+            split_trailers = (kind == "split-trailers")
+            frames += _data_frames(stream_id, body, 0)
+            frames += _block_frames(_HEADERS, _END_STREAM, stream_id, b"", deflater.deflate(_trailers(k)), split_trailers)
+        elif kind == "empty-first":
+            frames += _frame(_DATA, 0, stream_id, b"") + _data_frames(stream_id, body, _END_STREAM)
+        elif kind == "empty-end":
+            frames += _data_frames(stream_id, body, 0) + _frame(_DATA, _END_STREAM, stream_id, b"")
+        elif kind == "padded":
+            half = len(body) // 2
+            frames += _frame(_DATA, _PADDED, stream_id, bytes([5]) + body[:half] + b"\x00" * 5)
+            frames += _frame(_DATA, _PADDED | _END_STREAM, stream_id, bytes([0]) + body[half:])
         else:
-            body = _frame(_DATA, _END_STREAM, stream_id, path.encode())
+            body_frames = _data_frames(stream_id, body, _END_STREAM)
             if kind == "late":
-                held = body
+                held = body_frames
                 return frames
-            frames += body
+            frames += body_frames
         frames += held
         held = b""
         return frames
@@ -93,6 +170,14 @@ actor _Server(cap: net.TCPListenCap, on_listen: action(int) -> None, on_error: a
     def _on_connection_error(c: net.TCPListenConnection, error: str):
         pass
 
+    def _send(c: net.TCPListenConnection, frames: bytes):
+        """Write frames to the client, and take the payloads of their DATA
+        frames from the flow-control windows"""
+        for stream_id, length in _data_payloads(frames):
+            windows[0] = windows[0] - length
+            windows[stream_id] = windows.get_def(stream_id, _INITIAL_WINDOW) - length
+        c.write(frames)
+
     def _on_receive(c: net.TCPListenConnection, data: bytes):
         buf += data
         if preface:
@@ -105,12 +190,28 @@ actor _Server(cap: net.TCPListenCap, on_listen: action(int) -> None, on_error: a
             length = (buf[0] << 16) + (buf[1] << 8) + buf[2]
             if len(buf) < 9 + length:
                 break
-            if buf[3] == _HEADERS:
-                # A request: a HEADERS frame with its whole header block
-                stream_id = ((buf[5] & 0x7f) << 24) + (buf[6] << 16) + (buf[7] << 8) + buf[8]
-                request = inflater.inflate(buf[9:9 + length])
-                c.write(_response(stream_id, request[":path"]))
+            frame_type = buf[3]
+            flags = buf[4]
+            stream_id = ((buf[5] & 0x7f) << 24) + (buf[6] << 16) + (buf[7] << 8) + buf[8]
+            payload = buf[9:9 + length]
             buf = buf[9 + length:]
+            if frame_type == _HEADERS:
+                # A request starts with a HEADERS frame with its whole
+                # header block
+                paths[stream_id] = inflater.inflate(payload)[":path"]
+                bodies[stream_id] = b""
+            elif frame_type == _DATA:
+                bodies[stream_id] = bodies[stream_id] + payload
+                if len(payload) > 0 and paths[stream_id].startswith("/large/"):
+                    # Give the client back the window that the frame took
+                    c.write(_window_update(stream_id, len(payload)) + _window_update(0, len(payload)))
+            elif frame_type == _WINDOW_UPDATE:
+                increment = ((payload[0] & 0x7f) << 24) + (payload[1] << 16) + (payload[2] << 8) + payload[3]
+                if increment == 0:
+                    on_error("WINDOW_UPDATE with increment 0 on stream " + str(stream_id))
+                windows[stream_id] = windows.get_def(stream_id, _INITIAL_WINDOW) + increment
+            if (frame_type == _HEADERS or frame_type == _DATA) and (flags & _END_STREAM) != 0:
+                _send(c, _response(stream_id, paths[stream_id], bodies[stream_id]))
 
     def close():
         l = listener
@@ -122,19 +223,25 @@ actor _Server(cap: net.TCPListenCap, on_listen: action(int) -> None, on_error: a
     def __startup__():
         listener = net.TCPListener(cap, "127.0.0.1", 0, _on_listen, _on_accept)
 
+def _has_trailers(path: str) -> bool:
+    """Whether the response to path ends with trailers"""
+    kind = path.split("/")[1]
+    return kind == "trailers" or kind == "split-trailers"
+
 def _expected_headers(path: str) -> dict[str, str]:
     """The header fields of the response to path, trailers included"""
     k = int(path.split("/")[2])
     headers = _response_headers(k)
-    if path.startswith("/trailers/"):
+    if _has_trailers(path):
         headers.update(_trailers(k).items())
     return headers
 
 actor _test_responses_on_one_connection(t: testing.EnvT):
     """Each response on a connection gets the header fields that the server
     sent, also when its header block refers to entries that earlier blocks
-    added to the dynamic table"""
-    paths = ["/plain/1", "/push/2", "/late/3", "/split/4", "/trailers/5", "/plain/6"]
+    added to the dynamic table, and also when the header block that ends
+    its stream ends in a CONTINUATION frame"""
+    paths = ["/plain/1", "/push/2", "/late/3", "/split/4", "/trailers/5", "/plain/6", "/split-trailers/7"]
     var responses: dict[str, dict[str, str]] = {}
     var done = False
     var server: ?_Server = None
@@ -181,8 +288,10 @@ actor _test_responses_on_one_connection(t: testing.EnvT):
 actor _test_raw_streams_on_one_connection(t: testing.EnvT):
     """The header callback of a raw stream gets the header fields of each
     header block, the trailers on their own, also when a block refers to
-    entries that earlier blocks added to the dynamic table"""
-    paths = ["/plain/1", "/trailers/2", "/plain/3"]
+    entries that earlier blocks added to the dynamic table. The callback
+    for the trailers gets the end of the stream, also when their header
+    block ends in a CONTINUATION frame."""
+    paths = ["/plain/1", "/trailers/2", "/plain/3", "/split-trailers/4"]
     var expected: list[(u32, dict[str, str], bool)] = []
     var got: list[(u32, dict[str, str], bool)] = []
     var done = False
@@ -201,8 +310,9 @@ actor _test_raw_streams_on_one_connection(t: testing.EnvT):
 
     def _on_headers(c: client.Http2Client, stream_id: u32, headers: dict[str, str], end_stream: bool):
         got.append((stream_id, headers, end_stream))
-        # A header block for each response and one for the trailers
-        if len(got) == len(paths) + 1:
+        # A header block for each response, and one for the trailers of
+        # each response that has them
+        if len(got) == len(expected):
             try:
                 for i in range(len(got)):
                     got_stream_id, got_headers, got_end_stream = got[i]
@@ -233,10 +343,313 @@ actor _test_raw_streams_on_one_connection(t: testing.EnvT):
             stream_id = c.start_raw_stream(_on_headers, _on_data)
             k = int(path.split("/")[2])
             expected.append((stream_id, _response_headers(k), False))
-            if path.startswith("/trailers/"):
+            if _has_trailers(path):
                 expected.append((stream_id, _trailers(k), True))
             request = {":method": "GET", ":scheme": "http", ":authority": "127.0.0.1", ":path": path}
             c.raw_send_headers(stream_id, request, True)
+
+    def __startup__():
+        server = _Server(net.TCPListenCap(net.TCPCap(net.NetCap(t.env.cap))), _on_listen, _on_server_error)
+
+actor _test_empty_data_frames(t: testing.EnvT):
+    """A response whose body has an empty DATA frame gets its header fields
+    and body, also when that frame ends the stream and nothing follows it,
+    and the client sends no WINDOW_UPDATE frame with increment 0 for it"""
+    # One request after the other, so the client sends its WINDOW_UPDATE
+    # frames for a response before the next request
+    paths = ["/empty-first/1", "/empty-end/2"]
+    var count = 0
+    var done = False
+    var server: ?_Server = None
+
+    def _finish(error: ?Exception):
+        if not done:
+            done = True
+            s = server
+            if s is not None:
+                s.close()
+            if error is not None:
+                t.failure(error)
+            else:
+                t.success()
+
+    def _on_response(c: client.Http2Client, headers: dict[str, str], body: bytes):
+        path = paths[count]
+        count += 1
+        try:
+            testing.assertEqual(body, path.encode(), "body of the response to " + path)
+            testing.assertEqual(headers, _expected_headers(path), "headers of the response to " + path)
+            if count < len(paths):
+                c.get(paths[count], _on_response)
+            else:
+                _finish(None)
+        except Exception as e:
+            _finish(e)
+
+    def _on_connect(c: client.Http2Client):
+        pass
+
+    def _on_error(c: client.Http2Client, error: str):
+        _finish(Exception("Http2Client error: " + error))
+
+    def _on_server_error(error: str):
+        _finish(Exception("Server error: " + error))
+
+    def _on_listen(port: int):
+        tcp_cap = net.TCPCap(net.NetCap(t.env.cap))
+        c = client.Http2Client(net.TCPConnectCap(tcp_cap), "127.0.0.1", port, _on_connect, _on_error, tls=False)
+        c.get(paths[0], _on_response)
+
+    def __startup__():
+        server = _Server(net.TCPListenCap(net.TCPCap(net.NetCap(t.env.cap))), _on_listen, _on_server_error)
+
+actor _test_post_bodies(t: testing.EnvT):
+    """post() sends request bodies of 256 bytes and more, also in more than
+    one DATA frame, and gets the response that echoes each body"""
+    sizes = [1, 300, 20000]
+    var count = 0
+    var done = False
+    var server: ?_Server = None
+
+    def _finish(error: ?Exception):
+        if not done:
+            done = True
+            s = server
+            if s is not None:
+                s.close()
+            if error is not None:
+                t.failure(error)
+            else:
+                t.success()
+
+    def _post(c: client.Http2Client):
+        c.post("/echo/" + str(count + 1), _body(sizes[count]), _on_response)
+
+    def _on_response(c: client.Http2Client, headers: dict[str, str], body: bytes):
+        size = sizes[count]
+        count += 1
+        try:
+            testing.assertEqual(len(body), size, "length of the echo of a body of " + str(size) + " bytes")
+            testing.assertTrue(body == _body(size), "echo of a body of " + str(size) + " bytes")
+            testing.assertEqual(headers, _response_headers(count), "headers of the echo of a body of " + str(size) + " bytes")
+            if count < len(sizes):
+                _post(c)
+            else:
+                _finish(None)
+        except Exception as e:
+            _finish(e)
+
+    def _on_connect(c: client.Http2Client):
+        pass
+
+    def _on_error(c: client.Http2Client, error: str):
+        _finish(Exception("Http2Client error: " + error))
+
+    def _on_server_error(error: str):
+        _finish(Exception("Server error: " + error))
+
+    def _on_listen(port: int):
+        tcp_cap = net.TCPCap(net.NetCap(t.env.cap))
+        _post(client.Http2Client(net.TCPConnectCap(tcp_cap), "127.0.0.1", port, _on_connect, _on_error, tls=False))
+
+    def __startup__():
+        server = _Server(net.TCPListenCap(net.TCPCap(net.NetCap(t.env.cap))), _on_listen, _on_server_error)
+
+actor _test_ignored_frames(t: testing.EnvT):
+    """A response gets its header fields and body when the server sends a
+    PRIORITY frame and a frame of an unknown type before it"""
+    var done = False
+    var server: ?_Server = None
+
+    def _finish(error: ?Exception):
+        if not done:
+            done = True
+            s = server
+            if s is not None:
+                s.close()
+            if error is not None:
+                t.failure(error)
+            else:
+                t.success()
+
+    def _on_response(c: client.Http2Client, headers: dict[str, str], body: bytes):
+        try:
+            testing.assertEqual(body, b"/ignored/1", "body of the response to /ignored/1")
+            testing.assertEqual(headers, _expected_headers("/ignored/1"), "headers of the response to /ignored/1")
+            _finish(None)
+        except Exception as e:
+            _finish(e)
+
+    def _on_connect(c: client.Http2Client):
+        pass
+
+    def _on_error(c: client.Http2Client, error: str):
+        _finish(Exception("Http2Client error: " + error))
+
+    def _on_server_error(error: str):
+        _finish(Exception("Server error: " + error))
+
+    def _on_listen(port: int):
+        tcp_cap = net.TCPCap(net.NetCap(t.env.cap))
+        c = client.Http2Client(net.TCPConnectCap(tcp_cap), "127.0.0.1", port, _on_connect, _on_error, tls=False)
+        c.get("/ignored/1", _on_response)
+
+    def __startup__():
+        server = _Server(net.TCPListenCap(net.TCPCap(net.NetCap(t.env.cap))), _on_listen, _on_server_error)
+
+actor _test_padded_responses(t: testing.EnvT):
+    """A response in padded DATA frames gets its body without the padding,
+    and the client gives the server back the whole payload of those frames
+    as flow-control window, the padding too"""
+    # One request after the other, so the client sends its WINDOW_UPDATE
+    # frames for a response before the next request
+    paths = ["/padded/1", "/windows/2"]
+    var count = 0
+    var done = False
+    var server: ?_Server = None
+
+    def _finish(error: ?Exception):
+        if not done:
+            done = True
+            s = server
+            if s is not None:
+                s.close()
+            if error is not None:
+                t.failure(error)
+            else:
+                t.success()
+
+    def _on_response(c: client.Http2Client, headers: dict[str, str], body: bytes):
+        path = paths[count]
+        count += 1
+        try:
+            testing.assertEqual(headers, _expected_headers(path), "headers of the response to " + path)
+            if count < len(paths):
+                testing.assertEqual(body, path.encode(), "body of the response to " + path)
+                c.get(paths[count], _on_response)
+            else:
+                testing.assertEqual(body, b"65535 65535", "connection window and largest stream window at the server")
+                _finish(None)
+        except Exception as e:
+            _finish(e)
+
+    def _on_connect(c: client.Http2Client):
+        pass
+
+    def _on_error(c: client.Http2Client, error: str):
+        _finish(Exception("Http2Client error: " + error))
+
+    def _on_server_error(error: str):
+        _finish(Exception("Server error: " + error))
+
+    def _on_listen(port: int):
+        tcp_cap = net.TCPCap(net.NetCap(t.env.cap))
+        c = client.Http2Client(net.TCPConnectCap(tcp_cap), "127.0.0.1", port, _on_connect, _on_error, tls=False)
+        c.get(paths[0], _on_response)
+
+    def __startup__():
+        server = _Server(net.TCPListenCap(net.TCPCap(net.NetCap(t.env.cap))), _on_listen, _on_server_error)
+
+actor _test_push_promise_window(t: testing.EnvT):
+    """The client opens the flow-control window of a promised stream no
+    further than 2^31-1, the largest window that RFC 9113 allows"""
+    # One request after the other, so the client sends its WINDOW_UPDATE
+    # frames for a response before the next request
+    paths = ["/push/1", "/windows/2"]
+    var count = 0
+    var done = False
+    var server: ?_Server = None
+
+    def _finish(error: ?Exception):
+        if not done:
+            done = True
+            s = server
+            if s is not None:
+                s.close()
+            if error is not None:
+                t.failure(error)
+            else:
+                t.success()
+
+    def _on_response(c: client.Http2Client, headers: dict[str, str], body: bytes):
+        path = paths[count]
+        count += 1
+        try:
+            testing.assertEqual(headers, _expected_headers(path), "headers of the response to " + path)
+            if count < len(paths):
+                testing.assertEqual(body, path.encode(), "body of the response to " + path)
+                c.get(paths[count], _on_response)
+            else:
+                largest = int(body.decode().split(" ")[1])
+                testing.assertTrue(largest <= 0x7fffffff, "largest stream window at the server, " + str(largest) + ", is at most 2^31-1")
+                _finish(None)
+        except Exception as e:
+            _finish(e)
+
+    def _on_connect(c: client.Http2Client):
+        pass
+
+    def _on_error(c: client.Http2Client, error: str):
+        _finish(Exception("Http2Client error: " + error))
+
+    def _on_server_error(error: str):
+        _finish(Exception("Server error: " + error))
+
+    def _on_listen(port: int):
+        tcp_cap = net.TCPCap(net.NetCap(t.env.cap))
+        c = client.Http2Client(net.TCPConnectCap(tcp_cap), "127.0.0.1", port, _on_connect, _on_error, tls=False)
+        c.get(paths[0], _on_response)
+
+    def __startup__():
+        server = _Server(net.TCPListenCap(net.TCPCap(net.NetCap(t.env.cap))), _on_listen, _on_server_error)
+
+actor _test_post_windows(t: testing.EnvT):
+    """post() sends a body larger than the initial flow-control window as
+    the server opens the stream window, and a body that fills the windows
+    exactly"""
+    var count = 0
+    var done = False
+    var server: ?_Server = None
+
+    def _finish(error: ?Exception):
+        if not done:
+            done = True
+            s = server
+            if s is not None:
+                s.close()
+            if error is not None:
+                t.failure(error)
+            else:
+                t.success()
+
+    def _on_response(c: client.Http2Client, headers: dict[str, str], body: bytes):
+        count += 1
+        try:
+            testing.assertEqual(headers, _response_headers(count), "headers of response " + str(count))
+            if count == 1:
+                testing.assertEqual(body, b"ok", "answer to a body of 100000 bytes")
+                # The server gave back all the window, so 65535 bytes fill
+                # the connection window and the stream window exactly
+                c.post("/echo/2", _body(_INITIAL_WINDOW), _on_response)
+            else:
+                testing.assertTrue(body == _body(_INITIAL_WINDOW), "echo of a body of 65535 bytes")
+                _finish(None)
+        except Exception as e:
+            _finish(e)
+
+    def _on_connect(c: client.Http2Client):
+        pass
+
+    def _on_error(c: client.Http2Client, error: str):
+        _finish(Exception("Http2Client error: " + error))
+
+    def _on_server_error(error: str):
+        _finish(Exception("Server error: " + error))
+
+    def _on_listen(port: int):
+        tcp_cap = net.TCPCap(net.NetCap(t.env.cap))
+        c = client.Http2Client(net.TCPConnectCap(tcp_cap), "127.0.0.1", port, _on_connect, _on_error, tls=False)
+        c.post("/large/1", _body(100000), _on_response)
 
     def __startup__():
         server = _Server(net.TCPListenCap(net.TCPCap(net.NetCap(t.env.cap))), _on_listen, _on_server_error)
