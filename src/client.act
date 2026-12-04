@@ -37,30 +37,40 @@ END_STREAM: u32 = 0x1
 
 class DataFrame(Frame):
 
-    def __init__(self, data: bytes, pad_len: int, stream_id: u32, end_stream=False):
+    def __init__(self, data: bytes, pad_len: int, stream_id: u32, end_stream=False, padded=False):
         self.data = data
         self.pad_len = pad_len
         self.stream_id = stream_id
         self.end_stream = end_stream
+        # With PADDED the payload has a Pad Length field, also when the Pad
+        # Length is 0
+        self.padded = padded or pad_len > 0
+
+    def payload_length(self) -> int:
+        """The length of the payload, which flow control counts whole: the
+        data, and with PADDED the Pad Length field and the padding"""
+        if self.padded:
+            return len(self.data) + 1 + self.pad_len
+        return len(self.data)
 
     def serialize(self):
         serialized = b''
 
         length = u32(len(self.data))
         flags: u32 = 0x0
-        if self.pad_len > 0:
+        if self.padded:
             length += u32(self.pad_len + 1)
             flags |= PADDED
 
         if self.end_stream:
             flags |= END_STREAM
 
-        serialized += bytes([int(length & 0xFF0000), int(length & 0xFF00), int(length & 0xFF)])
+        serialized += bytes([int((length & 0xFF0000) >> 16), int((length & 0xFF00) >> 8), int(length & 0xFF)])
         # Type field
         serialized += bytes([0x00])
         serialized += bytes([int(flags)])
-        serialized += bytes([int(self.stream_id & 0x7F000000), int(self.stream_id & 0xFF0000), int(self.stream_id & 0xFF00), int(self.stream_id & 0xFF)])
-        if self.pad_len > 0:
+        serialized += bytes([int((self.stream_id & 0x7F000000) >> 24), int((self.stream_id & 0xFF0000) >> 16), int((self.stream_id & 0xFF00) >> 8), int(self.stream_id & 0xFF)])
+        if self.padded:
             serialized += bytes([self.pad_len & 0xFF])
         serialized += self.data
         serialized += b'\x00' * self.pad_len
@@ -117,8 +127,9 @@ class HeadersFrame(Frame):
         if self.pad_len > 0:
             serialized += bytes([self.pad_len & 0xFF])
         if self.priority:
-            # Stub for implementing priority later
-            pass
+            # The default priority: no stream dependency and weight 16, which
+            # the frame carries as 15
+            serialized += bytes([0x00, 0x00, 0x00, 0x00, 15])
         serialized += self.field_data
         serialized += b'\x00' * self.pad_len
 
@@ -192,9 +203,9 @@ class SettingsFrame(Frame):
         serialized += bytes([flags])
         # Stream ID always 0 for settings frame
         serialized += bytes([0x00, 0x00, 0x00, 0x00])
-        #for name, value in self.settings.items():
-        #    #stub settings payload for now
-        #    pass
+        for setting, value in self.settings.items():
+            serialized += bytes([int(setting >> 8), int(setting & 0xFF)])
+            serialized += bytes([int((value & 0xFF000000) >> 24), int((value & 0xFF0000) >> 16), int((value & 0xFF00) >> 8), int(value & 0xFF)])
 
         return serialized
 
@@ -232,7 +243,7 @@ class PushPromiseFrame(Frame):
 
         serialized += bytes([int((length32 & 0xFF0000) >> 16), int((length32 & 0xFF00) >> 8), int(length32 & 0xFF)])
         # Type field
-        serialized += bytes([0x01])
+        serialized += bytes([0x05])
         serialized += bytes([int(flags)])
         serialized += bytes([int((self.stream_id & 0x7F000000) >> 24), int((self.stream_id & 0xFF0000) >> 16), int((self.stream_id & 0xFF00) >> 8), int(self.stream_id & 0xFF)])
         if self.pad_len > 0:
@@ -354,7 +365,7 @@ class ContinuationFrame(Frame):
 
         serialized += bytes([int((length32 & 0xFF0000) >> 16), int((length32 & 0xFF00) >> 8), int(length32 & 0xFF)])
         # Type field
-        serialized += bytes([0x01])
+        serialized += bytes([0x09])
         serialized += bytes([int(flags)])
         serialized += bytes([int((self.stream_id & 0x7F000000) >> 24), int((self.stream_id & 0xFF0000) >> 16), int((self.stream_id & 0xFF00) >> 8), int(self.stream_id & 0xFF)])
         serialized += self.field_data
@@ -439,7 +450,7 @@ class OpenState(StreamState):
             if frame.end_stream:
                 next_state = HalfClosedRemoteState()
             if not frame.end_headers:
-                next_state = HeadersContinueState(next_state)
+                next_state = HeadersContinueState(next_state, frame.end_stream)
 
             return next_state
         elif isinstance(frame, PushPromiseFrame):
@@ -517,8 +528,11 @@ class ClosedState(StreamState):
         return self
 
 class HeadersContinueState(StreamState):
-    def __init__(self, follow_state):
+    def __init__(self, follow_state, end_stream: bool):
         self.follow_state = follow_state
+        # The END_STREAM flag of the HEADERS frame, which ends the stream
+        # when the last CONTINUATION frame of the header block arrives
+        self.end_stream = end_stream
 
     def next_state_recv(self, frame: Frame) -> StreamState:
         if isinstance(frame, ContinuationFrame):
@@ -585,12 +599,18 @@ class Stream(object):
 
         if isinstance(frame, PushPromiseFrame):
             self.pp_fields_buffer += frame.field_data
-            reply_frames.append(WindowUpdateFrame(0x7fffffff, frame.promised_stream_id))
+            # The client sends no SETTINGS_INITIAL_WINDOW_SIZE, so the window
+            # of the promised stream starts at the default of 65535 bytes,
+            # and no window may grow beyond 2^31-1 (RFC 9113, section 6.9.1)
+            reply_frames.append(WindowUpdateFrame(0x7fffffff - 65535, frame.promised_stream_id))
             if frame.end_headers:
                 promised_stream_id = frame.promised_stream_id
         elif isinstance(frame, DataFrame):
             self.data_buffer += frame.data
-            reply_frames.append(WindowUpdateFrame(u32(len(frame.data)), self.stream_id))
+            # Flow control counts the whole payload, padding too, and a
+            # WINDOW_UPDATE frame with increment 0 is a protocol error
+            if frame.payload_length() > 0:
+                reply_frames.append(WindowUpdateFrame(u32(frame.payload_length()), self.stream_id))
             end_stream = frame.end_stream
         elif isinstance(frame, HeadersFrame):
             self.fields_buffer += frame.field_data
@@ -603,24 +623,27 @@ class Stream(object):
             if isinstance(state, HeadersContinueState):
                 self.fields_buffer += frame.field_data
                 end_headers = frame.end_headers
+                end_stream = (state.end_stream and frame.end_headers)
             if isinstance(state, PPContinueState):
                 self.pp_fields_buffer += frame.field_data
                 if frame.end_headers:
                     promised_stream_id = state.promised_stream_id
-            if isinstance(following_state, ClosedState):
-                end_stream = True
 
         self.state = following_state
         return reply_frames, end_headers, end_stream, promised_stream_id
 
 def decode_frame(buffer: bytes, log_handler: ?logging.Handler = None) -> (?Frame, int):
+    """The frame at the start of buffer and the number of bytes it takes.
+    The frame is None for a frame that the client ignores, and the number
+    of bytes is 0 while buffer does not hold the whole frame."""
 
     logh = logging.Handler("http2.decode_frame")
     if log_handler is not None:
         logh.set_handler(log_handler)
     logger = logging.Logger(logh)
 
-    if len(buffer) < 10:
+    # A frame is a 9-byte header and a payload, which can be empty
+    if len(buffer) < 9:
         return None, 0
 
     length = (buffer[0] << 16) + (buffer[1] << 8) + buffer[2]
@@ -639,12 +662,15 @@ def decode_frame(buffer: bytes, log_handler: ?logging.Handler = None) -> (?Frame
     if type == 0:
         # DATA
         pad_len = 0
+        data_len = length
+        padded = bool(flags & PADDED)
         end_stream = bool(flags & END_STREAM)
-        if flags & PADDED:
+        if padded:
             pad_len = buffer[0]
             buffer = buffer[1:]
-        data = buffer[:length-pad_len]
-        return DataFrame(data, pad_len, stream_id, end_stream), (length + 9)
+            data_len -= (1 + pad_len)
+        data = buffer[:data_len]
+        return DataFrame(data, pad_len, stream_id, end_stream, padded), (length + 9)
     elif type == 1:
         # HEADERS
         pad_len = 0
@@ -676,7 +702,7 @@ def decode_frame(buffer: bytes, log_handler: ?logging.Handler = None) -> (?Frame
                              (buffer[i + 4] << 8) + buffer[i + 5])
             settings[setting_id] = setting_value
         #print('SETTINGS frame decoded, ', (length + 9), ' bytes consumed from buffer')
-        return SettingsFrame(settings, flags == 0x1), (length + 9)
+        return SettingsFrame(settings, (flags & ACK) != 0), (length + 9)
     elif type == 5:
         pad_len = 0
         field_data_len = length - 4
@@ -684,7 +710,7 @@ def decode_frame(buffer: bytes, log_handler: ?logging.Handler = None) -> (?Frame
         if flags & PADDED:
             pad_len = buffer[0]
             buffer = buffer[1:]
-            field_data_len -= 1
+            field_data_len -= (1 + pad_len)
         promised_stream_id = u32((buffer[0] << 24) + (buffer[1] << 16) +
                                  (buffer[2] << 8) + buffer[3]) & 0x7fffffff
         buffer = buffer[4:]
@@ -692,9 +718,9 @@ def decode_frame(buffer: bytes, log_handler: ?logging.Handler = None) -> (?Frame
     elif type == 7:
         last_stream_id = u32((buffer[0] << 24) + (buffer[1] << 16) +
                              (buffer[2] << 8) + buffer[3]) & 0x7fffffff
-        error_code = ((buffer[0] << 24) + (buffer[1] << 16) +
-                         (buffer[2] << 8) + buffer[3])
-        debug_data = buffer[4:length]
+        error_code = ((buffer[4] << 24) + (buffer[5] << 16) +
+                         (buffer[6] << 8) + buffer[7])
+        debug_data = buffer[8:length]
         return GoAwayFrame(last_stream_id, error_code, debug_data), (length + 9)
     elif type == 6:
         # PING
@@ -711,10 +737,13 @@ def decode_frame(buffer: bytes, log_handler: ?logging.Handler = None) -> (?Frame
         end_headers = bool(flags & END_HEADERS)
         return ContinuationFrame(buffer[:field_data_len], stream_id, end_headers), (length + 9)
         #return None, 0
-        
-        
-    logger.error('Unknown frame type', {'type': type})
-    return None, 0
+
+
+    # A PRIORITY frame or a frame of an unknown type. The client does not
+    # use priorities, and RFC 9113 (section 5.5) has frames of unknown types
+    # discarded.
+    logger.debug('Ignored frame', {'type': type, 'length': length})
+    return None, (length + 9)
 
 
 actor Http2Client(cap: net.TCPConnectCap, address: str, port: int, on_connect: action(Http2Client) -> None, on_error: action(Http2Client, str) -> None, tls: bool, tls_verify: bool=True, connect_timeout: float=10.0, log_handler: ?logging.Handler=None):
@@ -805,10 +834,10 @@ actor Http2Client(cap: net.TCPConnectCap, address: str, port: int, on_connect: a
 
         frames = []
         frame, consumed_bytes = decode_frame(recv_buffer, logh)
-        while frame is not None:
-            if isinstance(frame, Frame):
+        while consumed_bytes > 0:
+            if frame is not None:
                 frames.append(frame)
-                recv_buffer = recv_buffer[consumed_bytes:]
+            recv_buffer = recv_buffer[consumed_bytes:]
             frame, consumed_bytes = decode_frame(recv_buffer)
         
         for frame in frames:
@@ -831,6 +860,8 @@ actor Http2Client(cap: net.TCPConnectCap, address: str, port: int, on_connect: a
                     connection_window += int(frame.increment_size)
                 else:
                     logger.notice('Receive WINDOW_UPDATE frame', {'increment_size': frame.increment_size, 'stream_id': frame.stream_id})
+                    if frame.stream_id in streams:
+                        streams[frame.stream_id].window_deduction -= int(frame.increment_size)
             elif isinstance(frame, PingFrame):
                 if not frame.ack:
                      # PING replies are given priority
@@ -840,8 +871,8 @@ actor Http2Client(cap: net.TCPConnectCap, address: str, port: int, on_connect: a
                 dest_stream = streams[frame.stream_id]
                 reply_frames, end_headers, end_stream, new_stream_id = dest_stream.receive_frame(frame)
 
-                if isinstance(frame, DataFrame):
-                    send_queue.append(WindowUpdateFrame(u32(len(frame.data)), 0))
+                if isinstance(frame, DataFrame) and frame.payload_length() > 0:
+                    send_queue.append(WindowUpdateFrame(u32(frame.payload_length()), 0))
 
                 # Inflating a header block adds entries to the dynamic table
                 # that later blocks refer to, so each block is inflated once,
@@ -861,8 +892,7 @@ actor Http2Client(cap: net.TCPConnectCap, address: str, port: int, on_connect: a
                     if end_headers:
                         header_cb(self, frame.stream_id, headers, end_stream)
 
-                for frame in reply_frames:
-                    send_queue.append(frame)
+                send_queue.extend(reply_frames)
                 if new_stream_id > 0:
                     promised_headers = inflater.inflate(dest_stream.pp_fields_buffer)
                     dest_stream.pp_fields_buffer = b''
@@ -903,10 +933,10 @@ actor Http2Client(cap: net.TCPConnectCap, address: str, port: int, on_connect: a
                 deferred_frames.append(frame)
                 continue
             if isinstance(frame, DataFrame):
-                length = len(frame.data)
-                if (length < connection_window and
-                    length < (int(settings[SETTINGS_INITIAL_WINDOW_SIZE]) -
-                              streams[frame.stream_id].window_deduction)):
+                length = frame.payload_length()
+                if (length <= connection_window and
+                    length <= (int(settings[SETTINGS_INITIAL_WINDOW_SIZE]) -
+                               streams[frame.stream_id].window_deduction)):
                     connection_window -= length
                     streams[frame.stream_id].window_deduction += length
                 else:
