@@ -37,18 +37,28 @@ END_STREAM: u32 = 0x1
 
 class DataFrame(Frame):
 
-    def __init__(self, data: bytes, pad_len: int, stream_id: u32, end_stream=False):
+    def __init__(self, data: bytes, pad_len: int, stream_id: u32, end_stream=False, padded=False):
         self.data = data
         self.pad_len = pad_len
         self.stream_id = stream_id
         self.end_stream = end_stream
+        # With PADDED the payload has a Pad Length field, also when the Pad
+        # Length is 0
+        self.padded = padded or pad_len > 0
+
+    def payload_length(self) -> int:
+        """The length of the payload, which flow control counts whole: the
+        data, and with PADDED the Pad Length field and the padding"""
+        if self.padded:
+            return len(self.data) + 1 + self.pad_len
+        return len(self.data)
 
     def serialize(self):
         serialized = b''
 
         length = u32(len(self.data))
         flags: u32 = 0x0
-        if self.pad_len > 0:
+        if self.padded:
             length += u32(self.pad_len + 1)
             flags |= PADDED
 
@@ -60,7 +70,7 @@ class DataFrame(Frame):
         serialized += bytes([0x00])
         serialized += bytes([int(flags)])
         serialized += bytes([int((self.stream_id & 0x7F000000) >> 24), int((self.stream_id & 0xFF0000) >> 16), int((self.stream_id & 0xFF00) >> 8), int(self.stream_id & 0xFF)])
-        if self.pad_len > 0:
+        if self.padded:
             serialized += bytes([self.pad_len & 0xFF])
         serialized += self.data
         serialized += b'\x00' * self.pad_len
@@ -593,9 +603,10 @@ class Stream(object):
                 promised_stream_id = frame.promised_stream_id
         elif isinstance(frame, DataFrame):
             self.data_buffer += frame.data
-            # A WINDOW_UPDATE frame with increment 0 is a protocol error
-            if len(frame.data) > 0:
-                reply_frames.append(WindowUpdateFrame(u32(len(frame.data)), self.stream_id))
+            # Flow control counts the whole payload, padding too, and a
+            # WINDOW_UPDATE frame with increment 0 is a protocol error
+            if frame.payload_length() > 0:
+                reply_frames.append(WindowUpdateFrame(u32(frame.payload_length()), self.stream_id))
             end_stream = frame.end_stream
         elif isinstance(frame, HeadersFrame):
             self.fields_buffer += frame.field_data
@@ -647,12 +658,15 @@ def decode_frame(buffer: bytes, log_handler: ?logging.Handler = None) -> (?Frame
     if type == 0:
         # DATA
         pad_len = 0
+        data_len = length
+        padded = bool(flags & PADDED)
         end_stream = bool(flags & END_STREAM)
-        if flags & PADDED:
+        if padded:
             pad_len = buffer[0]
             buffer = buffer[1:]
-        data = buffer[:length-pad_len]
-        return DataFrame(data, pad_len, stream_id, end_stream), (length + 9)
+            data_len -= (1 + pad_len)
+        data = buffer[:data_len]
+        return DataFrame(data, pad_len, stream_id, end_stream, padded), (length + 9)
     elif type == 1:
         # HEADERS
         pad_len = 0
@@ -692,7 +706,7 @@ def decode_frame(buffer: bytes, log_handler: ?logging.Handler = None) -> (?Frame
         if flags & PADDED:
             pad_len = buffer[0]
             buffer = buffer[1:]
-            field_data_len -= 1
+            field_data_len -= (1 + pad_len)
         promised_stream_id = u32((buffer[0] << 24) + (buffer[1] << 16) +
                                  (buffer[2] << 8) + buffer[3]) & 0x7fffffff
         buffer = buffer[4:]
@@ -851,8 +865,8 @@ actor Http2Client(cap: net.TCPConnectCap, address: str, port: int, on_connect: a
                 dest_stream = streams[frame.stream_id]
                 reply_frames, end_headers, end_stream, new_stream_id = dest_stream.receive_frame(frame)
 
-                if isinstance(frame, DataFrame) and len(frame.data) > 0:
-                    send_queue.append(WindowUpdateFrame(u32(len(frame.data)), 0))
+                if isinstance(frame, DataFrame) and frame.payload_length() > 0:
+                    send_queue.append(WindowUpdateFrame(u32(frame.payload_length()), 0))
 
                 # Inflating a header block adds entries to the dynamic table
                 # that later blocks refer to, so each block is inflated once,
@@ -914,7 +928,7 @@ actor Http2Client(cap: net.TCPConnectCap, address: str, port: int, on_connect: a
                 deferred_frames.append(frame)
                 continue
             if isinstance(frame, DataFrame):
-                length = len(frame.data)
+                length = frame.payload_length()
                 if (length < connection_window and
                     length < (int(settings[SETTINGS_INITIAL_WINDOW_SIZE]) -
                               streams[frame.stream_id].window_deduction)):
