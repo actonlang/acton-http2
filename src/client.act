@@ -698,7 +698,7 @@ def decode_frame(buffer: bytes, log_handler: ?logging.Handler = None) -> (?Frame
                              (buffer[i + 4] << 8) + buffer[i + 5])
             settings[setting_id] = setting_value
         #print('SETTINGS frame decoded, ', (length + 9), ' bytes consumed from buffer')
-        return SettingsFrame(settings, flags == 0x1), (length + 9)
+        return SettingsFrame(settings, (flags & ACK) != 0), (length + 9)
     elif type == 5:
         pad_len = 0
         field_data_len = length - 4
@@ -714,9 +714,9 @@ def decode_frame(buffer: bytes, log_handler: ?logging.Handler = None) -> (?Frame
     elif type == 7:
         last_stream_id = u32((buffer[0] << 24) + (buffer[1] << 16) +
                              (buffer[2] << 8) + buffer[3]) & 0x7fffffff
-        error_code = ((buffer[0] << 24) + (buffer[1] << 16) +
-                         (buffer[2] << 8) + buffer[3])
-        debug_data = buffer[4:length]
+        error_code = ((buffer[4] << 24) + (buffer[5] << 16) +
+                         (buffer[6] << 8) + buffer[7])
+        debug_data = buffer[8:length]
         return GoAwayFrame(last_stream_id, error_code, debug_data), (length + 9)
     elif type == 6:
         # PING
