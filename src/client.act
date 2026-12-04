@@ -624,7 +624,8 @@ def decode_frame(buffer: bytes, log_handler: ?logging.Handler = None) -> (?Frame
         logh.set_handler(log_handler)
     logger = logging.Logger(logh)
 
-    if len(buffer) < 10:
+    # A frame is a 9-byte header and a payload, which can be empty
+    if len(buffer) < 9:
         return None, 0
 
     length = (buffer[0] << 16) + (buffer[1] << 8) + buffer[2]
