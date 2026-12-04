@@ -127,8 +127,9 @@ class HeadersFrame(Frame):
         if self.pad_len > 0:
             serialized += bytes([self.pad_len & 0xFF])
         if self.priority:
-            # Stub for implementing priority later
-            pass
+            # The default priority: no stream dependency and weight 16, which
+            # the frame carries as 15
+            serialized += bytes([0x00, 0x00, 0x00, 0x00, 15])
         serialized += self.field_data
         serialized += b'\x00' * self.pad_len
 
@@ -202,9 +203,9 @@ class SettingsFrame(Frame):
         serialized += bytes([flags])
         # Stream ID always 0 for settings frame
         serialized += bytes([0x00, 0x00, 0x00, 0x00])
-        #for name, value in self.settings.items():
-        #    #stub settings payload for now
-        #    pass
+        for setting, value in self.settings.items():
+            serialized += bytes([int(setting >> 8), int(setting & 0xFF)])
+            serialized += bytes([int((value & 0xFF000000) >> 24), int((value & 0xFF0000) >> 16), int((value & 0xFF00) >> 8), int(value & 0xFF)])
 
         return serialized
 
