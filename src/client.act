@@ -593,7 +593,9 @@ class Stream(object):
                 promised_stream_id = frame.promised_stream_id
         elif isinstance(frame, DataFrame):
             self.data_buffer += frame.data
-            reply_frames.append(WindowUpdateFrame(u32(len(frame.data)), self.stream_id))
+            # A WINDOW_UPDATE frame with increment 0 is a protocol error
+            if len(frame.data) > 0:
+                reply_frames.append(WindowUpdateFrame(u32(len(frame.data)), self.stream_id))
             end_stream = frame.end_stream
         elif isinstance(frame, HeadersFrame):
             self.fields_buffer += frame.field_data
@@ -842,7 +844,7 @@ actor Http2Client(cap: net.TCPConnectCap, address: str, port: int, on_connect: a
                 dest_stream = streams[frame.stream_id]
                 reply_frames, end_headers, end_stream, new_stream_id = dest_stream.receive_frame(frame)
 
-                if isinstance(frame, DataFrame):
+                if isinstance(frame, DataFrame) and len(frame.data) > 0:
                     send_queue.append(WindowUpdateFrame(u32(len(frame.data)), 0))
 
                 # Inflating a header block adds entries to the dynamic table
