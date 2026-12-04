@@ -564,6 +564,7 @@ class Stream(object):
     fields_buffer: bytes
     pp_fields_buffer: bytes
     data_buffer: bytes
+    headers: dict[str, str]
 
     def __init__(self, stream_id: u32, init_state: StreamState = OpenState()):
         self.stream_id = stream_id
@@ -571,6 +572,7 @@ class Stream(object):
         self.fields_buffer = b''
         self.pp_fields_buffer = b''
         self.data_buffer = b''
+        self.headers = {}
         self.state = init_state
 
     def receive_frame(self, frame: Frame) -> (list[Frame], bool, bool, u32):
@@ -584,7 +586,8 @@ class Stream(object):
         if isinstance(frame, PushPromiseFrame):
             self.pp_fields_buffer += frame.field_data
             reply_frames.append(WindowUpdateFrame(0x7fffffff, frame.promised_stream_id))
-            promised_stream_id = frame.promised_stream_id
+            if frame.end_headers:
+                promised_stream_id = frame.promised_stream_id
         elif isinstance(frame, DataFrame):
             self.data_buffer += frame.data
             reply_frames.append(WindowUpdateFrame(u32(len(frame.data)), self.stream_id))
@@ -596,10 +599,14 @@ class Stream(object):
         elif isinstance(frame, WindowUpdateFrame):
             self.window_deduction -= int(frame.increment_size)
         elif isinstance(frame, ContinuationFrame):
-            if isinstance(self.state, HeadersContinueState):
+            state = self.state
+            if isinstance(state, HeadersContinueState):
                 self.fields_buffer += frame.field_data
-            if isinstance(self.state, PPContinueState):
+                end_headers = frame.end_headers
+            if isinstance(state, PPContinueState):
                 self.pp_fields_buffer += frame.field_data
+                if frame.end_headers:
+                    promised_stream_id = state.promised_stream_id
             if isinstance(following_state, ClosedState):
                 end_stream = True
 
@@ -836,28 +843,39 @@ actor Http2Client(cap: net.TCPConnectCap, address: str, port: int, on_connect: a
                 if isinstance(frame, DataFrame):
                     send_queue.append(WindowUpdateFrame(u32(len(frame.data)), 0))
 
+                # Inflating a header block adds entries to the dynamic table
+                # that later blocks refer to, so each block is inflated once,
+                # when its last frame arrives
+                headers = {}
+                if end_headers:
+                    headers = inflater.inflate(dest_stream.fields_buffer)
+                    dest_stream.fields_buffer = b''
+                    dest_stream.headers.update(headers.items())
+
                 if frame.stream_id in raw_cbs:
                     header_cb, data_cb = raw_cbs[frame.stream_id]
 
                     if isinstance(frame, DataFrame):
                         data_cb(self, frame.stream_id, frame.data, end_stream)
 
-                    if end_headers and new_stream_id == 0:
-                        header_cb(self, frame.stream_id, inflater.inflate(dest_stream.fields_buffer), end_stream)
+                    if end_headers:
+                        header_cb(self, frame.stream_id, headers, end_stream)
 
                 for frame in reply_frames:
                     send_queue.append(frame)
                 if new_stream_id > 0:
+                    promised_headers = inflater.inflate(dest_stream.pp_fields_buffer)
+                    dest_stream.pp_fields_buffer = b''
                     logger.info('Launch new stream with id', {'new_stream_id': new_stream_id})
-                    logger.debug('', {'stream_id': frame.stream_id, 'headers': inflater.inflate(dest_stream.pp_fields_buffer)})
+                    logger.debug('', {'stream_id': frame.stream_id, 'headers': promised_headers})
                     streams[new_stream_id] = Stream(new_stream_id)
-                    promised_pushes.append((inflater.inflate(dest_stream.pp_fields_buffer), streams[new_stream_id]))
+                    promised_pushes.append((promised_headers, streams[new_stream_id]))
                 if end_stream:
                     logger.info('Stream ended', {'stream_id': frame.stream_id,
-                                                 'headers': inflater.inflate(dest_stream.fields_buffer),
+                                                 'headers': dest_stream.headers,
                                                  'data': dest_stream.data_buffer})
                     if dest_stream.stream_id in response_cbs:
-                        response_cbs[dest_stream.stream_id](self, inflater.inflate(dest_stream.fields_buffer), dest_stream.data_buffer)
+                        response_cbs[dest_stream.stream_id](self, dest_stream.headers, dest_stream.data_buffer)
 
         _send_frames()
 
