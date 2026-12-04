@@ -618,6 +618,9 @@ class Stream(object):
         return reply_frames, end_headers, end_stream, promised_stream_id
 
 def decode_frame(buffer: bytes, log_handler: ?logging.Handler = None) -> (?Frame, int):
+    """The frame at the start of buffer and the number of bytes it takes.
+    The frame is None for a frame that the client ignores, and the number
+    of bytes is 0 while buffer does not hold the whole frame."""
 
     logh = logging.Handler("http2.decode_frame")
     if log_handler is not None:
@@ -716,10 +719,13 @@ def decode_frame(buffer: bytes, log_handler: ?logging.Handler = None) -> (?Frame
         end_headers = bool(flags & END_HEADERS)
         return ContinuationFrame(buffer[:field_data_len], stream_id, end_headers), (length + 9)
         #return None, 0
-        
-        
-    logger.error('Unknown frame type', {'type': type})
-    return None, 0
+
+
+    # A PRIORITY frame or a frame of an unknown type. The client does not
+    # use priorities, and RFC 9113 (section 5.5) has frames of unknown types
+    # discarded.
+    logger.debug('Ignored frame', {'type': type, 'length': length})
+    return None, (length + 9)
 
 
 actor Http2Client(cap: net.TCPConnectCap, address: str, port: int, on_connect: action(Http2Client) -> None, on_error: action(Http2Client, str) -> None, tls: bool, tls_verify: bool=True, connect_timeout: float=10.0, log_handler: ?logging.Handler=None):
@@ -810,10 +816,10 @@ actor Http2Client(cap: net.TCPConnectCap, address: str, port: int, on_connect: a
 
         frames = []
         frame, consumed_bytes = decode_frame(recv_buffer, logh)
-        while frame is not None:
-            if isinstance(frame, Frame):
+        while consumed_bytes > 0:
+            if frame is not None:
                 frames.append(frame)
-                recv_buffer = recv_buffer[consumed_bytes:]
+            recv_buffer = recv_buffer[consumed_bytes:]
             frame, consumed_bytes = decode_frame(recv_buffer)
         
         for frame in frames:
