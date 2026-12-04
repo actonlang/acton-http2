@@ -439,7 +439,7 @@ class OpenState(StreamState):
             if frame.end_stream:
                 next_state = HalfClosedRemoteState()
             if not frame.end_headers:
-                next_state = HeadersContinueState(next_state)
+                next_state = HeadersContinueState(next_state, frame.end_stream)
 
             return next_state
         elif isinstance(frame, PushPromiseFrame):
@@ -517,8 +517,11 @@ class ClosedState(StreamState):
         return self
 
 class HeadersContinueState(StreamState):
-    def __init__(self, follow_state):
+    def __init__(self, follow_state, end_stream: bool):
         self.follow_state = follow_state
+        # The END_STREAM flag of the HEADERS frame, which ends the stream
+        # when the last CONTINUATION frame of the header block arrives
+        self.end_stream = end_stream
 
     def next_state_recv(self, frame: Frame) -> StreamState:
         if isinstance(frame, ContinuationFrame):
@@ -603,12 +606,11 @@ class Stream(object):
             if isinstance(state, HeadersContinueState):
                 self.fields_buffer += frame.field_data
                 end_headers = frame.end_headers
+                end_stream = (state.end_stream and frame.end_headers)
             if isinstance(state, PPContinueState):
                 self.pp_fields_buffer += frame.field_data
                 if frame.end_headers:
                     promised_stream_id = state.promised_stream_id
-            if isinstance(following_state, ClosedState):
-                end_stream = True
 
         self.state = following_state
         return reply_frames, end_headers, end_stream, promised_stream_id
