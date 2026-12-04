@@ -232,7 +232,7 @@ class PushPromiseFrame(Frame):
 
         serialized += bytes([int((length32 & 0xFF0000) >> 16), int((length32 & 0xFF00) >> 8), int(length32 & 0xFF)])
         # Type field
-        serialized += bytes([0x01])
+        serialized += bytes([0x05])
         serialized += bytes([int(flags)])
         serialized += bytes([int((self.stream_id & 0x7F000000) >> 24), int((self.stream_id & 0xFF0000) >> 16), int((self.stream_id & 0xFF00) >> 8), int(self.stream_id & 0xFF)])
         if self.pad_len > 0:
@@ -354,7 +354,7 @@ class ContinuationFrame(Frame):
 
         serialized += bytes([int((length32 & 0xFF0000) >> 16), int((length32 & 0xFF00) >> 8), int(length32 & 0xFF)])
         # Type field
-        serialized += bytes([0x01])
+        serialized += bytes([0x09])
         serialized += bytes([int(flags)])
         serialized += bytes([int((self.stream_id & 0x7F000000) >> 24), int((self.stream_id & 0xFF0000) >> 16), int((self.stream_id & 0xFF00) >> 8), int(self.stream_id & 0xFF)])
         serialized += self.field_data
