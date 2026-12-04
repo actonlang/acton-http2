@@ -38,35 +38,56 @@ void *acton_realloc_cb(void *ptr, size_t size, void *mem_user_data) {
     return acton_realloc(ptr, size);
 }
 
-B_NoneType http2Q_hpackQ_DeflaterD__init_deflater (http2Q_hpackQ_Deflater self) {
+static struct B_MemoryError http2Q_hpackQ_allocation_failed_error =
+    STATIC_EXCEPTION(B_MemoryError, "Unable to allocate the HPACK state");
+
+// The deflater of self. __init__ makes it, and so does the first deflate
+// after a restore from the database or deserialize, which leave the ?cptr
+// None. A new deflater starts with an empty dynamic table, as a new
+// connection does. The connection that the old table belonged to does not
+// survive a restore either.
+static nghttp2_hd_deflater *http2Q_hpackQ_Deflater_state(http2Q_hpackQ_Deflater self) {
+    if (self->_deflater != NULL)
+        return self->_deflater;
     nghttp2_mem *mem = acton_malloc(sizeof(nghttp2_mem));
     *mem = (nghttp2_mem){NULL, acton_malloc_cb, acton_free_cb,
                          acton_calloc_cb, acton_realloc_cb};
-    nghttp2_hd_deflater *deflater;
-    nghttp2_hd_deflate_new2(&deflater, DEFAULT_MAX_BUFLEN, mem);
-    //nghttp2_hd_deflate_new(&deflater, DEFAULT_MAX_BUFLEN);
-    // A GC pointer kept in an integer attribute needs the write barrier too
-    self->_deflater = (uint64_t)(uintptr_t)deflater;
-    ACTON_WBAR(self, &self->_deflater, deflater);
+    nghttp2_hd_deflater *deflater = NULL;
+    if (nghttp2_hd_deflate_new2(&deflater, DEFAULT_MAX_BUFLEN, mem) != 0)
+        RAISE_EXC(&http2Q_hpackQ_allocation_failed_error);
+    ACTON_STORE(self, self->_deflater, deflater);
+    return deflater;
+}
+
+// The inflater of self, made by __init__ and by the first inflate after a
+// restore, as the deflater is
+static nghttp2_hd_inflater *http2Q_hpackQ_Inflater_state(http2Q_hpackQ_Inflater self) {
+    if (self->_inflater != NULL)
+        return self->_inflater;
+    nghttp2_mem *mem = acton_malloc(sizeof(nghttp2_mem));
+    *mem = (nghttp2_mem){NULL, acton_malloc_cb, acton_free_cb,
+	                 acton_calloc_cb, acton_realloc_cb};
+    nghttp2_hd_inflater *inflater = NULL;
+    // On the GC heap like the deflater, so the collector frees the inflater
+    // together with the Inflater object
+    if (nghttp2_hd_inflate_new2(&inflater, mem) != 0)
+        RAISE_EXC(&http2Q_hpackQ_allocation_failed_error);
+    ACTON_STORE(self, self->_inflater, inflater);
+    return inflater;
+}
+
+B_NoneType http2Q_hpackQ_DeflaterD__init_deflater (http2Q_hpackQ_Deflater self) {
+    http2Q_hpackQ_Deflater_state(self);
     return B_None;
 }
 
 B_NoneType http2Q_hpackQ_InflaterD__init_inflater (http2Q_hpackQ_Inflater self) {
-    nghttp2_mem *mem = acton_malloc(sizeof(nghttp2_mem));
-    *mem = (nghttp2_mem){NULL, acton_malloc_cb, acton_free_cb,
-	                 acton_calloc_cb, acton_realloc_cb};
-    nghttp2_hd_inflater *inflater;
-    // On the GC heap like the deflater, so the collector frees the inflater
-    // together with the Inflater object
-    nghttp2_hd_inflate_new2(&inflater, mem);
-    // A GC pointer kept in an integer attribute needs the write barrier too
-    self->_inflater = (uint64_t)(uintptr_t)inflater;
-    ACTON_WBAR(self, &self->_inflater, inflater);
+    http2Q_hpackQ_Inflater_state(self);
     return B_None;
 }
 
 B_bytes http2Q_hpackQ_DeflaterD_deflate(http2Q_hpackQ_Deflater self, B_dict headers) {
-    nghttp2_hd_deflater *deflater = (nghttp2_hd_deflater *)(uintptr_t)self->_deflater;
+    nghttp2_hd_deflater *deflater = http2Q_hpackQ_Deflater_state(self);
 
     B_IteratorD_dict_items iter = $NEW(B_IteratorD_dict_items, headers);
     $WORD nxt;
@@ -135,7 +156,7 @@ B_bytes http2Q_hpackQ_DeflaterD_deflate(http2Q_hpackQ_Deflater self, B_dict head
 }
 
 B_dict http2Q_hpackQ_InflaterD_inflate(http2Q_hpackQ_Inflater self, B_bytes compressed_headers) {
-    nghttp2_hd_inflater *inflater = (nghttp2_hd_inflater *)(uintptr_t)self->_inflater;
+    nghttp2_hd_inflater *inflater = http2Q_hpackQ_Inflater_state(self);
 
     size_t inlen = (size_t)compressed_headers->nbytes;
     uint8_t *in = (uint8_t*)compressed_headers->str;

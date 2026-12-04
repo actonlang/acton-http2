@@ -1,10 +1,13 @@
 import testing
 
 class Deflater:
-    _deflater: u64
+    # The HPACK deflater of nghttp2 with its dynamic table, in GC memory. A
+    # restore leaves it None, and the next deflate makes a new one, with the
+    # empty table of a new connection.
+    _deflater: ?cptr
 
     def __init__(self):
-        self._deflater = 0
+        self._deflater = None
         self._init_deflater()
 
     def _init_deflater(self):
@@ -14,10 +17,13 @@ class Deflater:
         NotImplemented
 
 class Inflater:
-    _inflater: u64
+    # The HPACK inflater of nghttp2 with its dynamic table, in GC memory. A
+    # restore leaves it None, and the next inflate makes a new one, with the
+    # empty table of a new connection.
+    _inflater: ?cptr
 
     def __init__(self):
-        self._inflater = 0
+        self._inflater = None
         self._init_inflater()
 
     def _init_inflater(self):
