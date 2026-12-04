@@ -599,7 +599,10 @@ class Stream(object):
 
         if isinstance(frame, PushPromiseFrame):
             self.pp_fields_buffer += frame.field_data
-            reply_frames.append(WindowUpdateFrame(0x7fffffff, frame.promised_stream_id))
+            # The client sends no SETTINGS_INITIAL_WINDOW_SIZE, so the window
+            # of the promised stream starts at the default of 65535 bytes,
+            # and no window may grow beyond 2^31-1 (RFC 9113, section 6.9.1)
+            reply_frames.append(WindowUpdateFrame(0x7fffffff - 65535, frame.promised_stream_id))
             if frame.end_headers:
                 promised_stream_id = frame.promised_stream_id
         elif isinstance(frame, DataFrame):
@@ -889,8 +892,7 @@ actor Http2Client(cap: net.TCPConnectCap, address: str, port: int, on_connect: a
                     if end_headers:
                         header_cb(self, frame.stream_id, headers, end_stream)
 
-                for frame in reply_frames:
-                    send_queue.append(frame)
+                send_queue.extend(reply_frames)
                 if new_stream_id > 0:
                     promised_headers = inflater.inflate(dest_stream.pp_fields_buffer)
                     dest_stream.pp_fields_buffer = b''
