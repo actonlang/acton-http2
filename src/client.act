@@ -857,6 +857,8 @@ actor Http2Client(cap: net.TCPConnectCap, address: str, port: int, on_connect: a
                     connection_window += int(frame.increment_size)
                 else:
                     logger.notice('Receive WINDOW_UPDATE frame', {'increment_size': frame.increment_size, 'stream_id': frame.stream_id})
+                    if frame.stream_id in streams:
+                        streams[frame.stream_id].window_deduction -= int(frame.increment_size)
             elif isinstance(frame, PingFrame):
                 if not frame.ack:
                      # PING replies are given priority
@@ -930,9 +932,9 @@ actor Http2Client(cap: net.TCPConnectCap, address: str, port: int, on_connect: a
                 continue
             if isinstance(frame, DataFrame):
                 length = frame.payload_length()
-                if (length < connection_window and
-                    length < (int(settings[SETTINGS_INITIAL_WINDOW_SIZE]) -
-                              streams[frame.stream_id].window_deduction)):
+                if (length <= connection_window and
+                    length <= (int(settings[SETTINGS_INITIAL_WINDOW_SIZE]) -
+                               streams[frame.stream_id].window_deduction)):
                     connection_window -= length
                     streams[frame.stream_id].window_deduction += length
                 else:
