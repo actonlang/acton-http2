@@ -55,11 +55,11 @@ class DataFrame(Frame):
         if self.end_stream:
             flags |= END_STREAM
 
-        serialized += bytes([int(length & 0xFF0000), int(length & 0xFF00), int(length & 0xFF)])
+        serialized += bytes([int((length & 0xFF0000) >> 16), int((length & 0xFF00) >> 8), int(length & 0xFF)])
         # Type field
         serialized += bytes([0x00])
         serialized += bytes([int(flags)])
-        serialized += bytes([int(self.stream_id & 0x7F000000), int(self.stream_id & 0xFF0000), int(self.stream_id & 0xFF00), int(self.stream_id & 0xFF)])
+        serialized += bytes([int((self.stream_id & 0x7F000000) >> 24), int((self.stream_id & 0xFF0000) >> 16), int((self.stream_id & 0xFF00) >> 8), int(self.stream_id & 0xFF)])
         if self.pad_len > 0:
             serialized += bytes([self.pad_len & 0xFF])
         serialized += self.data
