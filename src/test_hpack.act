@@ -61,8 +61,17 @@ def _test_restored_tables():
             testing.assertNotNone(restored_deflater._deflater)
             testing.assertNotNone(restored_inflater._inflater)
             for k in range(4, 8):
-                testing.assertEqual(restored_inflater.inflate(restored_deflater.deflate(_headers(k))), _headers(k))
-                testing.assertEqual(inflater.inflate(deflater.deflate(_headers(k))), _headers(k))
+                # A Deflater that keeps its table refers to the entries that
+                # earlier blocks added, so its block is shorter than the block
+                # of a new Deflater, and only an Inflater that keeps its table
+                # decodes it
+                new_block = hpack.Deflater().deflate(_headers(k))
+                restored_block = restored_deflater.deflate(_headers(k))
+                original_block = deflater.deflate(_headers(k))
+                testing.assertTrue(len(restored_block) < len(new_block), "block of the restored Deflater")
+                testing.assertTrue(len(original_block) < len(new_block), "block of the original Deflater")
+                testing.assertEqual(restored_inflater.inflate(restored_block), _headers(k))
+                testing.assertEqual(inflater.inflate(original_block), _headers(k))
             return
     testing.error("deserialize did not give a Deflater and an Inflater")
 
