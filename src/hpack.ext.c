@@ -106,9 +106,9 @@ B_bytes http2Q_hpackQ_DeflaterD_deflate(http2Q_hpackQ_Deflater self, B_dict head
         B_value value = item->components[1];
         if (value && key->$class->$class_id == STR_ID &&
             value->$class->$class_id == STR_ID) {
-            nvs[i].name = (uint8_t*)fromB_str((B_str)key);
+            nvs[i].name = (uint8_t*)((B_str)key)->str;
 	    nvs[i].namelen = ((B_str)key)->nbytes;
-            nvs[i].value = (uint8_t*)fromB_str((B_str)value);
+            nvs[i].value = (uint8_t*)((B_str)value)->str;
 	    nvs[i].valuelen = ((B_str)value)->nbytes;
 	    // Just set to 0 for now, work out NO_INDEX flag later
 	    nvs[i].flags = 0;
