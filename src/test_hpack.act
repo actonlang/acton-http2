@@ -33,6 +33,17 @@ proc def _test_tables_churn_across_collections(t: testing.SyncT):
         headers = _churn_headers(k)
         testing.assertEqual(inflater.inflate(deflater.deflate(headers)), headers)
 
+def _test_concatenated_headers():
+    """Names, values and header blocks made by concatenation are read in
+    pieces"""
+    name = "x-long-" + _FILLER * 25
+    value = _FILLER * 40 + "end"
+    headers = {":method": "GET", ":path": "/long", name: value}
+    block = hpack.Deflater().deflate(headers)
+    flat = {":method": "GET", ":path": "/long", str(name): str(value)}
+    testing.assertEqual(block, hpack.Deflater().deflate(flat))
+    testing.assertEqual(hpack.Inflater().inflate(block[:700] + block[700:]), headers)
+
 def _test_many_inflaters():
     """Each new Inflater decodes the first header block of a connection"""
     block = hpack.Deflater().deflate(_headers(0))
